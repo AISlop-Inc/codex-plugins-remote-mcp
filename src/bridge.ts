@@ -55,6 +55,27 @@ const settingsTools: Tool[] = [
     },
 ]
 
+// ChatGPT's own features (Sites, Pages, pets, plugin management, ...), not connectors to outside services.
+// Hidden from every client: they are neither listed nor callable through this server.
+const hiddenNamespaces = new Set([
+    'automations',
+    'chatgpt_space',
+    'codex_document_control',
+    'hotline',
+    'pets',
+    'plugin_management',
+    'safety_settings',
+    'sites',
+    'video_understanding',
+    'writing_style',
+])
+
+function isHidden(name: string): boolean {
+    return hiddenNamespaces.has(name.split('.')[0])
+}
+
+const visible = (tool: Tool) => !isHidden(tool.name)
+
 // Tool catalogue cache per isolate, so tools/call can check a tool's connector without listing every time.
 let catalogue: {tools: Tool[], at: number} | null = null
 const catalogueTtlMs = 10 * 60 * 1000
@@ -85,7 +106,7 @@ async function bridgeServer(env: Env, caller: Caller): Promise<Server> {
         let cursor: string | undefined
         do {
             const page: Result = await relay('tools/list', cursor ? {cursor} : {})
-            tools.push(...(page.tools ?? []))
+            tools.push(...(page.tools ?? []).filter(visible))
             cursor = page.nextCursor
         } while (cursor)
         catalogue = {tools, at: Date.now()}
@@ -111,7 +132,7 @@ async function bridgeServer(env: Env, caller: Caller): Promise<Server> {
         if (request.params?.cursor) {
             // A client following upstream pages: filter that page only.
             const page: Result = await relay('tools/list', request.params)
-            return {...page, tools: (page.tools ?? []).filter((tool: Tool) => !disabled.has(connectorOf(tool))).map(present)}
+            return {...page, tools: (page.tools ?? []).filter((tool: Tool) => visible(tool) && !disabled.has(connectorOf(tool))).map(present)}
         }
         const tools = (await allTools()).filter((tool) => !disabled.has(connectorOf(tool))).map(present)
         return {tools: [...settingsTools, ...tools]}
@@ -127,6 +148,9 @@ async function bridgeServer(env: Env, caller: Caller): Promise<Server> {
         }
         if (name === defaultAccountTool) {
             return setDefaultAccount(caller.profile, request.params.arguments, await allTools(), settings)
+        }
+        if (isHidden(name)) {
+            return textResult(`${name} is not available through this server.`, true)
         }
         const tool = (await knownTools()).find((candidate) => candidate.name === name) ?? (await allTools()).find((candidate) => candidate.name === name)
         if (tool && (await settings.disabled(caller.profile)).includes(connectorOf(tool))) {

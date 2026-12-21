@@ -5,6 +5,7 @@ A Cloudflare Worker that exposes the ChatGPT/Codex remote MCP server (`https://c
 - Cloudflare Access (Managed OAuth) protects `/mcp`; the Worker verifies the Access JWT and derives a per-client profile from the OAuth redirect URI.
 - Codex credentials live in the `CodexAuth` Durable Object. A daily cron refreshes the session ahead of expiry, and `scripts/login.sh` uploads a fresh `auth.json`.
 - Upstream requests leave through a Workers VPC service (`EGRESS`) to the `codex-egress` proxy in the cluster, because `chatgpt.com` rejects Workers egress.
+- ChatGPT's own features (`sites`, `chatgpt_space`, `pets`, `automations`, `plugin_management`, ...) are hidden from every client; only connectors to outside services are exposed. The list is `hiddenNamespaces` in `src/bridge.ts`.
 - `ConnectorSettings` stores per-profile disabled connectors and default accounts. The extra `connector_settings.*` tools list, enable/disable, and set default accounts for those connectors.
 
 ## Development
