@@ -1,0 +1,34 @@
+{
+    "$schema": "./node_modules/wrangler/config-schema.json",
+    "name": "codex-mcp",
+    "account_id": "249ffe1ec04083daee0b2148ea5c8416",
+    "main": "src/index.ts",
+    "compatibility_date": "2026-11-01",
+    "compatibility_flags": ["nodejs_compat"],
+    // Only the custom domain, which sits behind Cloudflare Access; no workers.dev or preview URL to bypass it.
+    "workers_dev": false,
+    "preview_urls": false,
+    "routes": [{"pattern": "codex-mcp.7si.app", "custom_domain": true}],
+    // Daily Codex session renewal (src/index.ts scheduled). 18:30 UTC = 03:30 JST.
+    "triggers": {"crons": ["30 18 * * *"]},
+    // chatgpt.com rejects Workers egress; codex-egress is an nginx in the nanasiapps cluster (infra k8s/infra/codex-egress.yaml).
+    "vpc_services": [{"binding": "EGRESS", "service_id": "01a220b3-bd8c-7c40-827a-c4d0d9b4b74f"}],
+    "durable_objects": {"bindings": [
+        {"name": "CODEX_AUTH", "class_name": "CodexAuth"},
+        {"name": "CONNECTOR_SETTINGS", "class_name": "ConnectorSettings"}
+    ]},
+    "migrations": [
+        {"tag": "v1", "new_sqlite_classes": ["CodexAuth"]},
+        {"tag": "v2", "new_sqlite_classes": ["ConnectorSettings"]}
+    ],
+    // Access application "codex-mcp" (Managed OAuth) protects /mcp. Not secrets.
+    "vars": {
+        "ACCESS_TEAM_DOMAIN": "mattyatea.cloudflareaccess.com",
+        "ACCESS_AUD": "5f452b0bdb3c5f63efadb6fac10fd442a12ff655d2b08ca08aa9b03e33edb63f"
+    },
+    "observability": {
+        "enabled": true,
+        "logs": {"enabled": true, "invocation_logs": false}
+    }
+    // Secret: ADMIN_TOKEN (see scripts/setup-secrets.sh).
+}
