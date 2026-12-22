@@ -11,10 +11,13 @@ export default {
         if (pathname === '/mcp') {
             // Sign-in (OAuth through the Access identity provider) and policy checks happen in Cloudflare Access.
             const caller = await verifyAccess(request, env)
+            // Set by MCP 2026-07-28 clients and by the portal; both are only labels chosen by the client.
+            const rpc = {rpcMethod: request.headers.get('Mcp-Method'), client: request.headers.get('X-Forwarded-User-Agent')}
             if (!caller) {
+                console.warn('mcp request refused', JSON.stringify({method: request.method, ...rpc}))
                 return new Response('Forbidden: sign in through Cloudflare Access.\n', {status: 403})
             }
-            console.log('mcp request', JSON.stringify({profile: caller.profile, method: request.method}))
+            console.log('mcp request', JSON.stringify({profile: caller.profile, method: request.method, ...rpc}))
             return handleMcp(request, env, caller)
         }
         if (pathname.startsWith('/admin/')) {

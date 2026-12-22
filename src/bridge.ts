@@ -1,9 +1,10 @@
-import {Client, StreamableHTTPClientTransport} from '@modelcontextprotocol/client'
+import {Client, ProtocolError, StreamableHTTPClientTransport} from '@modelcontextprotocol/client'
 import {createMcpHandler, Server} from '@modelcontextprotocol/server'
 import * as z from 'zod/v4'
 import type {Caller} from './access.ts'
 import type {Credentials} from './codex-auth.ts'
 import {codexAuth, connectorSettings, egress, type Env} from './env.ts'
+import {isUpstreamFailure, parseRetryAfter, UpstreamError} from './upstream-error.ts'
 
 const upstreamUrl = new URL('https://chatgpt.com/backend-api/ps/mcp')
 const info = {name: 'codex-mcp-remote', version: '0.2.0'}
@@ -97,8 +98,18 @@ async function bridgeServer(env: Env, caller: Caller): Promise<Server> {
         console.warn('upstream sent an unsupported request', JSON.stringify({method: request.method, params: JSON.stringify(request.params ?? {}).slice(0, logHeadChars)}))
         throw new Error(`Unsupported request from upstream: ${request.method}`)
     }
-    await upstream.connect(new StreamableHTTPClientTransport(upstreamUrl, {fetch: upstreamFetch(env)}), {prior: {kind: 'legacy'}})
-    const relay = (method: string, params: Params): Promise<any> => upstream.request({method, params: withoutEnvelope(params)}, anyResult)
+    // Failing here would answer every request, even server/discover, with a bare HTTP 500 that hides the cause.
+    // Keep the failure and report it from the request that needs the upstream.
+    const connectFailure = await upstream.connect(new StreamableHTTPClientTransport(upstreamUrl, {fetch: upstreamFetch(env)}), {prior: {kind: 'legacy'}}).then(() => null, (error: unknown) => {
+        console.error('upstream connect failed', JSON.stringify({profile: caller.profile, error: errorHead(error)}))
+        return {error}
+    })
+    const relay = async (method: string, params: Params): Promise<any> => {
+        if (connectFailure) {
+            throw connectFailure.error
+        }
+        return upstream.request({method, params: withoutEnvelope(params)}, anyResult)
+    }
     const settings = connectorSettings(env)
 
     const allTools = async (): Promise<Tool[]> => {
@@ -138,7 +149,7 @@ async function bridgeServer(env: Env, caller: Caller): Promise<Server> {
         return {tools: [...settingsTools, ...tools]}
     })
 
-    server.setRequestHandler('tools/call', async (request) => {
+    const callTool = async (request: {params: Params & {name: string, arguments?: Record<string, unknown>}}): Promise<any> => {
         const {name} = request.params
         if (name === listTool) {
             return listConnectors(caller.profile, await allTools(), await settings.disabled(caller.profile), await settings.defaultLinks(caller.profile))
@@ -166,18 +177,40 @@ async function bridgeServer(env: Env, caller: Caller): Promise<Server> {
             }
             params = {...params, arguments: {...params.arguments, link_id: linkId}}
         }
-        let result: Result
-        try {
-            result = await relay('tools/call', params)
-        } catch (error) {
-            console.error('upstream tools/call failed', JSON.stringify({profile: caller.profile, tool: name, error: errorHead(error)}))
-            throw error
-        }
-        if (result.isError) {
-            // Keep the start of the upstream refusal so a failed write can be diagnosed; arguments are not logged.
-            console.warn('upstream tools/call isError', JSON.stringify({profile: caller.profile, tool: name, text: textHead(result)}))
-        }
+        const result: Result = await relay('tools/call', params)
         return withValidStructuredContent(result)
+    }
+
+    server.setRequestHandler('tools/call', async (request) => {
+        const {name} = request.params
+        const startedAt = Date.now()
+        // One line per call. Keep the start of a refusal so a failed write can be diagnosed; arguments and successful results are not logged.
+        const log = (outcome: 'ok' | 'tool_error' | 'rate_limited' | 'failed', error?: string) => {
+            const line = JSON.stringify({profile: caller.profile, tool: name, outcome, durationMs: Date.now() - startedAt, error})
+            if (outcome === 'ok') {
+                console.log('tool call', line)
+            } else if (outcome === 'failed') {
+                console.error('tool call', line)
+            } else {
+                console.warn('tool call', line)
+            }
+        }
+        try {
+            const result = await callTool(request)
+            if (result.isError) {
+                log('tool_error', textHead(result))
+            } else {
+                log('ok')
+            }
+            return result
+        } catch (error) {
+            log(error instanceof UpstreamError && error.status === 429 ? 'rate_limited' : 'failed', errorHead(error))
+            if (error instanceof ProtocolError) {
+                throw error
+            }
+            // A tool result reaches the agent as is, while clients and portals may replace a protocol error with their own text.
+            return textResult(`${name} failed: ${errorHead(error)}`, true)
+        }
     })
 
     if (capabilities.resources) {
@@ -371,17 +404,57 @@ function withoutEnvelope(params: Params): Params {
     return entries.length > 0 ? {...rest, _meta: Object.fromEntries(entries)} : rest
 }
 
+// Portals give up on a call after 60 seconds, so waiting out a rate limit has to leave time for the call itself.
+const rateLimitWaitMs = 20_000
+const rateLimitBackoffMs = [1000, 3000, 6000]
+// When ChatGPT said the rate limit ends; shared by the requests of this isolate, which all use the same account.
+let rateLimitedUntil = 0
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+// Created once per client request, so the upstream calls of that request share one waiting budget.
 function upstreamFetch(env: Env): typeof fetch {
     const auth = codexAuth(env)
+    const deadline = Date.now() + rateLimitWaitMs
     return async (_input, init) => {
         // The transport only ever targets upstreamUrl; the VPC egress relays that one endpoint.
         const send = (credentials: Credentials) => env.EGRESS.fetch(egress.chatgpt, {...init, headers: upstreamHeaders(init?.headers, credentials)})
-        const response = await send(await auth.credentials())
-        // Never replay tool calls: they may already have changed remote data.
-        if (response.status !== 401 || String(init?.body ?? '').includes('"tools/call"')) {
-            return response
+        for (let attempt = 0; ; attempt++) {
+            const limitedMs = rateLimitedUntil - Date.now()
+            if (init?.method === 'POST' && limitedMs > 0) {
+                if (rateLimitedUntil > deadline) {
+                    throw new UpstreamError(429, Math.ceil(limitedMs / 1000))
+                }
+                await sleep(limitedMs)
+                init.signal?.throwIfAborted()
+            }
+            let response = await send(await auth.credentials())
+            // Never replay tool calls: they may already have changed remote data.
+            if (response.status === 401 && !String(init?.body ?? '').includes('"tools/call"')) {
+                response = await send(await auth.credentials(true))
+            }
+            // Only POST carries requests; the SDK handles a refused GET stream itself.
+            if (init?.method !== 'POST' || !isUpstreamFailure(response.status)) {
+                return response
+            }
+            const {status} = response
+            const retryAfter = parseRetryAfter(response.headers.get('Retry-After'))
+            console.warn('upstream http failure', JSON.stringify({status, retryAfter, attempt, body: (await response.text().catch(() => '')).slice(0, logHeadChars)}))
+            if (status === 429) {
+                if (retryAfter !== null) {
+                    rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + retryAfter * 1000)
+                }
+                // A 429 is refused before the tool runs, so unlike other failures it is safe to send again.
+                const waitMs = Math.max(rateLimitBackoffMs[attempt] ?? Infinity, (retryAfter ?? 0) * 1000)
+                if (Date.now() + waitMs <= deadline) {
+                    console.warn('rate limit wait', JSON.stringify({waitMs, attempt}))
+                    await sleep(waitMs)
+                    init.signal?.throwIfAborted()
+                    continue
+                }
+            }
+            throw new UpstreamError(status, retryAfter)
         }
-        return send(await auth.credentials(true))
     }
 }
 
